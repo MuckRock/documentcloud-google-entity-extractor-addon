@@ -23,6 +23,26 @@ BYTE_LIMIT = 1000000
 BULK_LIMIT = 25
 
 
+def page_chunks(text):
+    """Keep pages intact when possible, splitting oversized ones at UTF-8 boundaries."""
+    data = text.encode("utf8")
+    start = 0
+    while len(data) - start > BYTE_LIMIT:
+        end = start + BYTE_LIMIT
+        # Prefer a word boundary in the latter half of the chunk.
+        space = data.rfind(b" ", start + BYTE_LIMIT // 2, end)
+        if space != -1:
+            end = space + 1
+        else:
+            while data[end] & 0xC0 == 0x80:
+                end -= 1
+        yield data[start:end].decode("utf8"), end - start
+        start = end
+    if start:
+        text = data[start:].decode("utf8")
+    yield text, len(data) - start
+
+
 class GCPEntityExtractor(AddOn):
     """Extract entities using GCP NLP API"""
 
@@ -80,38 +100,26 @@ class GCPEntityExtractor(AddOn):
         )
 
         for page in all_page_text["pages"]:
-            # page map is stored in unicode characters
-            # we add the current page's length in characters to the beginning of the
-            # last page, to get the start character of the next page
-            page_chars = len(page["contents"]) + 2
-            page_map.append(page_map[-1] + page_chars)
-            # the API limit is based on byte size, so we use the length of the
-            # content encoded into utf8
-            page_bytes = len(page["contents"].encode("utf8"))
-            if page_bytes > BYTE_LIMIT:
-                logger.error("Single page too long for entity extraction")
-                return
+            # Count the separators in both the UTF-32 offsets and the byte budget.
+            text = page["contents"] + "\n\n"
+            page_map.append(page_map[-1] + len(text))
+            for chunk, size in page_chunks(text):
+                if total_bytes + size > BYTE_LIMIT:
+                    logger.info("Extracting to page %d", page["page"])
+                    entities.extend(
+                        self.extract_entities_text("".join(texts), character_offset)
+                    )
+                    character_offset = total_characters
+                    texts = []
+                    total_bytes = 0
 
-            if total_bytes + page_bytes > BYTE_LIMIT:
-                # if adding another page would put us over the limit,
-                # send the current chunk of text to be analyzed
-                logger.info("Extracting to page %d", page["page"])
-                entities.extend(
-                    self.extract_entities_text("".join(texts), character_offset)
-                )
-                character_offset = total_characters
-                texts = [page["contents"] + "\n\n"]
-                total_bytes = page_bytes
-                total_characters += page_chars
-            else:
-                # otherwise append the current page and accumulate the length
-                texts.append(page["contents"] + "\n\n")
-                total_bytes += page_bytes
-                total_characters += page_chars
+                texts.append(chunk)
+                total_bytes += size
+                total_characters += len(chunk)
 
-        # analyze the remaining text
-        logger.info("Extracting to end")
-        entities.extend(self.extract_entities_text("".join(texts), character_offset))
+        if texts:
+            logger.info("Extracting to end")
+            entities.extend(self.extract_entities_text("".join(texts), character_offset))
 
         self.create_entity_occurrences(entities, document, page_map)
 
